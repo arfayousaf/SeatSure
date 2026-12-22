@@ -1,6 +1,7 @@
 services:
   db:
-    image: postgres:15
+    build: ./database
+    image: seatsure-db
     restart: unless-stopped
     environment:
       POSTGRES_DB: seatsure
@@ -10,40 +11,13 @@ services:
       - "5432:5432"
     volumes:
       - seatsure_pgdata:/var/lib/postgresql/data
-      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    networks:
+      - seatsure-net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U seatsure_user -d seatsure"]
       interval: 5s
       timeout: 3s
       retries: 10
-
-  backend:
-    build: ./backend
-    restart: unless-stopped
-    environment:
-      DATABASE_URL: postgresql://seatsure_user:local_dev_change_me@db:5432/seatsure
-      REDIS_URL: redis://redis:6379/0
-      FLASK_DEBUG: "false"
-      SECRET_KEY: ${SECRET_KEY}
-      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@seatsure.local}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ChangeMeSeatSure2026!}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    expose:
-      - "5000"
-
-  frontend:
-    build: ./frontend
-    restart: unless-stopped
-    ports:
-      - "8080:80"
-    depends_on:
-      - backend
-
 
   redis:
     image: redis:7-alpine
@@ -52,12 +26,51 @@ services:
       - "6379:6379"
     volumes:
       - seatsure_redisdata:/data
+    networks:
+      - seatsure-net
     command: ["redis-server", "--appendonly", "yes"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  backend:
+    build: ./backend
+    image: seatsure-backend
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://seatsure_user:local_dev_change_me@db:5432/seatsure
+      REDIS_URL: redis://redis:6379/0
+      FLASK_DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@seatsure.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - seatsure-net
+    expose:
+      - "5000"
+
+  frontend:
+    build: ./frontend
+    image: seatsure-frontend
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
+    networks:
+      - seatsure-net
+
+networks:
+  seatsure-net:
+    driver: bridge
 
 volumes:
   seatsure_pgdata:

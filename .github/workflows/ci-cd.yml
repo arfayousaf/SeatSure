@@ -1,0 +1,116 @@
+name: SeatSure CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build:
+    name: 1. Build frontend and backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build backend
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          python -m py_compile app.py admin_routes.py
+
+  test:
+    name: 2. Automated Selenium tests
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      SECRET_KEY: ci-only-secret-key
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start the full stack
+        run: docker compose up -d --build
+      - name: Wait until backend, database and Redis are healthy
+        run: curl --fail --retry 30 --retry-delay 3 --retry-all-errors http://localhost:8080/health
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run Selenium tests
+        env:
+          SEATSURE_URL: http://localhost:8080
+          HEADLESS: "true"
+        run: |
+          pip install -r tests/requirements.txt
+          python -u tests/test_selenium.py
+      - name: Show container logs if something failed
+        if: failure()
+        run: docker compose logs
+
+  docker:
+    name: 3. Build and push Docker images
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { image: seatsure-db, context: ./database }
+          - { image: seatsure-backend, context: ./backend }
+          - { image: seatsure-frontend, context: ./frontend }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ github.sha }}
+
+  deploy:
+    name: 4. Deploy to Kubernetes (staging)
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create a Kubernetes cluster
+        uses: helm/kind-action@v1
+      - name: Deploy the images that were just pushed
+        env:
+          DOCKER_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          sed -i -E "s#image: .*/(seatsure-[a-z]+):.*#image: ${DOCKER_USER}/\1:${GITHUB_SHA}#" k8s/*.yaml
+          kubectl create namespace seatsure
+          kubectl create secret generic seatsure-secrets -n seatsure \
+            --from-literal=DB_PASSWORD="$(openssl rand -hex 16)" \
+            --from-literal=SECRET_KEY="$(openssl rand -hex 32)" \
+            --from-literal=ADMIN_PASSWORD="$(openssl rand -hex 16)"
+          kubectl apply -f k8s/
+          for app in db redis backend frontend; do
+            kubectl rollout status deployment/$app -n seatsure --timeout=240s
+          done
+      - name: Verify the deployment
+        run: |
+          kubectl get pods,svc -n seatsure
+          kubectl port-forward -n seatsure svc/frontend 8090:8090 &
+          curl --fail --retry 10 --retry-delay 2 --retry-all-errors http://localhost:8090/health
+          curl --fail http://localhost:8090/api/movies
+      - name: Show details if something failed
+        if: failure()
+        run: |
+          kubectl get pods -n seatsure
+          kubectl describe pods -n seatsure
+          kubectl logs -n seatsure deployment/backend --tail=50
